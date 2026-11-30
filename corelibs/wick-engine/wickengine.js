@@ -49583,6 +49583,8 @@ Wick.Layer = class extends Wick.Base {
     this.locked = args.locked === undefined ? false : args.locked;
     this.hidden = args.hidden === undefined ? false : args.hidden;
     this.name = args.name || null;
+    this._isGuide = args.isGuide;
+    this.maskMode = args.maskMode;
   }
 
   _serialize(args) {
@@ -49590,6 +49592,8 @@ Wick.Layer = class extends Wick.Base {
 
     data.locked = this.locked;
     data.hidden = this.hidden;
+    if (typeof this._isGuide === 'boolean') data.isGuide = this._isGuide;
+    if (this._maskMode) data.maskMode = this._maskMode;
     return data;
   }
 
@@ -49598,6 +49602,50 @@ Wick.Layer = class extends Wick.Base {
 
     this.locked = data.locked;
     this.hidden = data.hidden;
+    this._isGuide = data.isGuide;
+    this.maskMode = data.maskMode;
+  }
+  /**
+   * How this layer works with the layers around it:
+   * null = normal, 'clip' = only shows where the layer below has paint,
+   * 'mask' = its shapes are a window for the 'masked' layers under it,
+   * 'masked' = only shows through the mask layer above.
+   * @type {string}
+   */
+
+
+  get maskMode() {
+    return this._maskMode || null;
+  }
+
+  set maskMode(maskMode) {
+    this._maskMode = ['clip', 'mask', 'masked'].indexOf(maskMode) !== -1 ? maskMode : null;
+  }
+  /**
+   * Guide layers show while editing but are left out of exports (and, if the editor
+   * says so, out of playback). Layers named Notes or Annotations are guides unless
+   * the switch has been turned off for them.
+   * @type {boolean}
+   */
+
+
+  get isGuide() {
+    if (typeof this._isGuide === 'boolean') return this._isGuide;
+    return /^\s*(notes?|annotations?)\s*$/i.test(this.name || '');
+  }
+
+  set isGuide(isGuide) {
+    this._isGuide = !!isGuide;
+  }
+  /**
+   * Should this layer be left out of what's drawn right now?
+   * @type {boolean}
+   */
+
+
+  get isLeftOutOfRender() {
+    if (!this.isGuide || !this.project) return false;
+    return this.project.isPublished || !!(this.project._playing && Wick.Layer.hideGuidesWhilePlaying);
   }
 
   get classname() {
@@ -51950,6 +51998,8 @@ Wick.Project = class extends Wick.Base {
 
 
   get canDraw() {
+    // The editor can say no too (for example, on a loop that isn't open for editing).
+    if (Wick.Project.drawBlocker && Wick.Project.drawBlocker(this)) return false;
     return !this.activeLayer.locked && !this.activeLayer.hidden;
   }
   /**
@@ -56961,6 +57011,7 @@ Wick.Frame = class extends Wick.Tickable {
 
 
   getRelativePlayheadPosition() {
+    if (!this.parentTimeline) return 1; // a frame that's not on a timeline (e.g. while undo rebuilds things)
     return this.parentTimeline.playheadPosition - this.start + 1;
   }
   /**
@@ -58833,6 +58884,18 @@ Wick.Tool = class {
 
 };
 Wick.Tools = {};
+
+/**
+ * Is this paper item deeper than directly inside a frame's layer?
+ * (Frame layers can sit inside clipping and mask groups.)
+ */
+Wick.Tools.isNested = function (item) {
+  var parent = item.parent;
+  if (!parent || !parent.parent) return false;
+  var type = parent.parent.data && parent.parent.data.wickType;
+  return !(type === 'clipgroup' || type === 'maskgroup');
+};
+
 /*
  * Copyright 2020 WICKLETS LLC
  *
@@ -59384,6 +59447,8 @@ Wick.Tools.Cursor = class extends Wick.Tool {
   onDoubleClick(e) {
     var selectedObject = this._selection.getSelectedObject();
 
+    if (selectedObject instanceof Wick.Clip && Wick.Clip.onEditLoop && Wick.Clip.onEditLoop(selectedObject)) return;
+
     if (selectedObject && selectedObject instanceof Wick.Clip) {
       // Double clicked a Clip, set the focus to that Clip.
       if (this.project.focusTimelineOfSelectedClip()) {
@@ -59395,7 +59460,8 @@ Wick.Tools.Cursor = class extends Wick.Tool {
     } else if (selectedObject && selectedObject instanceof Wick.Path && selectedObject.view.item instanceof paper.PointText) {// Double clicked text, switch to text tool and edit the text item.
       // TODO
     } else if (!selectedObject) {
-      // Double clicked the canvas, leave the current focus.
+      // Double tapped empty canvas: finish a loop that's open on the main timeline, if any.
+      if (Wick.Clip.onLeaveLoop && Wick.Clip.onLeaveLoop()) return; // Double clicked the canvas, leave the current focus.
       if (this.project.focusTimelineOfParentClip()) {
         this.fireEvent({
           eventName: 'canvasModified',
@@ -59463,6 +59529,8 @@ Wick.Tools.Cursor = class extends Wick.Tool {
 
         this._widget.finishTransformation();
 
+        if (Wick.onSelectionTransformed && this._widget.lastTransformMatrix) Wick.onSelectionTransformed(this._widget.lastTransformMatrix);
+        this._widget.lastTransformMatrix = null;
         this.fireEvent({
           eventName: 'canvasModified',
           actionName: 'cursorDrag'
@@ -59491,10 +59559,10 @@ Wick.Tools.Cursor = class extends Wick.Tool {
       } // You can't select individual children in a group, you can only select the whole thing.
 
 
-      if (newHitResult.item.parent.parent) {
+      if (Wick.Tools.isNested(newHitResult.item)) {
         newHitResult.type = 'fill';
 
-        while (newHitResult.item.parent.parent) {
+        while (Wick.Tools.isNested(newHitResult.item)) {
           newHitResult.item = newHitResult.item.parent;
         }
       } // this.paper.js has two names for strokes+curves, we don't need that extra info
@@ -60665,10 +60733,10 @@ Wick.Tools.PathCursor = class extends Wick.Tool {
       } // You can't select individual children in a group, you can only select the whole thing.
 
 
-      if (newHitResult.item.parent.parent) {
+      if (Wick.Tools.isNested(newHitResult.item)) {
         newHitResult.type = 'fill';
 
-        while (newHitResult.item.parent.parent) {
+        while (Wick.Tools.isNested(newHitResult.item)) {
           newHitResult.item = newHitResult.item.parent;
         }
       } // this.paper.js has two names for strokes+curves, we don't need that extra info
@@ -60974,7 +61042,7 @@ Wick.Tools.Text = class extends Wick.Tool {
   onMouseMove(e) {
     super.onMouseMove(e);
 
-    if (e.item && e.item.className === 'PointText' && !e.item.parent.parent) {
+    if (e.item && e.item.className === 'PointText' && !Wick.Tools.isNested(e.item)) {
       this.hoveredOverText = e.item;
       this.setCursor('text');
     } else {
@@ -61969,6 +62037,19 @@ class SelectionWidget {
     if (!this._currentTransformation) return;
 
     this._ghost.remove();
+    // Tell the editor exactly how things moved, so it can move other frames the same way.
+
+    var m = new paper.Matrix();
+
+    if (this.currentTransformation === 'translate') {
+      m.translate(this._ghost.position.subtract(this._ghost.data.initialPosition));
+    } else if (this.currentTransformation === 'scale') {
+      m.rotate(this.boxRotation, this.pivot).scale(this._ghost.data.scale, this.pivot).rotate(-this.boxRotation, this.pivot);
+    } else if (this.currentTransformation === 'rotate') {
+      m.rotate(this._ghost.rotation, this.pivot);
+    }
+
+    this.lastTransformMatrix = m;
 
     if (this.currentTransformation === 'translate') {
       var d = this._ghost.position.subtract(this._ghost.data.initialPosition);
@@ -62392,10 +62473,22 @@ paper.SelectionBox = class {
   }
 
   _getSelectableLayers() {
-    var self = this;
-    return this.paper.project.layers.filter(layer => {
-      return !layer.locked;
-    });
+    var layers = []; // Clipping and mask groups hold frame layers inside them.
+
+    var add = layer => {
+      if (layer.locked) return;
+
+      if (layer.data.wickType === 'clipgroup' || layer.data.wickType === 'maskgroup') {
+        layer.children.forEach(child => {
+          if (child instanceof paper.Layer) add(child);
+        });
+      } else {
+        layers.push(layer);
+      }
+    };
+
+    this.paper.project.layers.forEach(add);
+    return layers;
   }
 
 };
@@ -63122,12 +63215,22 @@ Wick.View.Project = class extends Wick.View {
 
 
     this.model.focus.timeline.view.render();
-    this.model.focus.timeline.view.frameLayers.forEach(layer => {
-      this.paper.project.addLayer(layer);
-
+    var activateIfActive = layer => {
       if (this.model.project && this.model.project.activeFrame && !layer.locked && (layer.data.wickType === 'paths' || layer.data.wickType === 'clipsandpaths') && layer.data.wickUUID === this.model.project.activeFrame.uuid) {
         layer.activate();
+      } // Clipping and mask groups hold frame layers inside them.
+
+
+      if (layer.data.wickType === 'clipgroup' || layer.data.wickType === 'maskgroup') {
+        layer.children.forEach(child => {
+          if (child instanceof paper.Layer) activateIfActive(child);
+        });
       }
+    };
+
+    this.model.focus.timeline.view.frameLayers.forEach(layer => {
+      this.paper.project.addLayer(layer);
+      activateIfActive(layer);
     }); // Render selection
 
     this.model.selection.view.render();
@@ -63736,16 +63839,141 @@ Wick.View.Timeline = class extends Wick.View {
 
   render() {
     this.frameLayers = [];
-    var layersInRenderOrder = this.model.layers.filter(layer => {
-      if (layer.project.isPublished && /^\s*(notes?|annotations?)\s*$/i.test(layer.name || '')) return false;
+
+    var project = this.model.project;
+    var layers = this.model.layers; // top layer first
+    var n = layers.length;
+    var paperScope = this.paper;
+
+    var shows = layer => {
+      // Layers named "Notes" or "Annotations" are teaching notes: visible while editing,
+      // never in exported or published animations.
+      if (layer.isLeftOutOfRender) return false;
       return layer.project.isPublished || !layer.hidden;
-    }).reverse();
-    layersInRenderOrder.forEach(layer => {
+    };
+    var mode = layers.map(layer => layer.maskMode);
+
+    // A clipping layer sticks to the first non-clipping layer under it.
+    var baseOf = i => {
+      for (var j = i + 1; j < n; j++) {
+        if (mode[j] !== 'clip') return mode[j] === 'mask' ? -1 : j;
+      }
+      return -1;
+    };
+
+    // A masked layer belongs to the nearest mask layer above it.
+    var maskOf = i => {
+      if (mode[i] !== 'masked') return -1;
+      for (var j = i - 1; j >= 0; j--) {
+        if (mode[j] === 'mask') return j;
+        if (mode[j] !== 'masked' && mode[j] !== 'clip') return -1;
+      }
+      return -1;
+    };
+
+    // Drawing things into their own little canvas first keeps clipping and masking
+    // from touching anything outside the group.
+    var makeGroup = kind => {
+      var group = new paperScope.Layer({insert: false});
+      group.blendMode = 'source-over';
+      group.data.wickType = kind;
+      return group;
+    };
+
+    var waiting = {}; // mask index -> [{onion, main}]
+
+    for (var i = n - 1; i >= 0; i--) {
+      var layer = layers[i];
+
+      if (mode[i] === 'clip' && baseOf(i) !== -1) continue;
+
+      if (mode[i] === 'mask') {
+        var group = waiting[i] || [];
+        var onionAll = [];
+        var mainAll = [];
+        group.forEach(g => {
+          onionAll = onionAll.concat(g.onion);
+          mainAll = mainAll.concat(g.main);
+        });
+
+        if (!shows(layer)) {
+          // A hidden mask lets everything under it show.
+          this.frameLayers = this.frameLayers.concat(onionAll, mainAll);
+          continue;
+        }
+
+        layer.view.render();
+        var maskFrameLayers = layer.view.activeFrameLayers;
+        this.frameLayers = this.frameLayers.concat(onionAll);
+
+        if (mainAll.length && maskFrameLayers.length) {
+          var maskGroup = makeGroup('maskgroup');
+          maskGroup.addChildren(mainAll);
+          var area = maskGroup.strokeBounds.expand(2);
+          maskFrameLayers.forEach(frameLayer => {
+            var shape = frameLayer.clone({insert: false});
+            shape.locked = true;
+            shape.opacity = 1;
+            shape.data = {wickType: 'maskshape'};
+            // A see-through box the size of the masked art, so everything outside the shape is cut away too.
+            shape.insertChild(0, new paperScope.Path.Rectangle({
+              rectangle: area,
+              fillColor: new paperScope.Color(0, 0, 0, 0),
+              insert: false,
+            }));
+            shape.blendMode = 'destination-in';
+            maskGroup.addChild(shape);
+          });
+          this.frameLayers.push(maskGroup);
+        }
+
+        // While you're working on the mask layer, see its shapes faintly on top so you can edit them.
+        var editingMask = !project.playing && !project.isPublished
+          && layer.parentClip && layer.parentClip.isFocus
+          && project.activeLayer === layer;
+        if (editingMask) {
+          this.frameLayers = this.frameLayers.concat(layer.view.onionSkinnedFramesLayers);
+          maskFrameLayers.forEach(frameLayer => {
+            frameLayer.opacity = 0.35;
+            this.frameLayers.push(frameLayer);
+          });
+        }
+        continue;
+      }
+
+      if (!shows(layer)) continue;
+
       layer.view.render();
-      this.frameLayers = this.frameLayers.concat(layer.view.onionSkinnedFramesLayers);
-      this.frameLayers = this.frameLayers.concat(layer.view.activeFrameLayers);
-    });
+      var onion = layer.view.onionSkinnedFramesLayers.slice();
+      var main = layer.view.activeFrameLayers.slice();
+
+      // Clipping layers stacked right above this one only show where this layer has paint.
+      var clipped = [];
+      for (var c = i - 1; c >= 0 && mode[c] === 'clip'; c--) {
+        var clipLayer = layers[c];
+        if (!shows(clipLayer)) continue;
+        clipLayer.view.render();
+        onion = onion.concat(clipLayer.view.onionSkinnedFramesLayers);
+        clipLayer.view.activeFrameLayers.forEach(frameLayer => {
+          frameLayer.blendMode = 'source-atop';
+          clipped.push(frameLayer);
+        });
+      }
+      if (clipped.length && main.length) {
+        var clipGroup = makeGroup('clipgroup');
+        clipGroup.addChildren(main.concat(clipped));
+        main = [clipGroup];
+      }
+
+      var maskIndex = maskOf(i);
+      if (maskIndex !== -1) {
+        (waiting[maskIndex] = waiting[maskIndex] || []).push({onion: onion, main: main});
+      } else {
+        this.frameLayers = this.frameLayers.concat(onion, main);
+      }
+    }
   }
+
 
 };
 /*
@@ -63788,6 +64016,7 @@ Wick.View.Layer = class extends Wick.View {
       this.activeFrameLayers.push(frame.view.objectsLayer);
       frame.view.objectsLayer.locked = false;
       frame.view.objectsLayer.opacity = 1.0;
+      frame.view.objectsLayer.blendMode = 'normal';
     } // Disable mouse events on layers if they are locked.
     // (However, this is ignored while the project is playing so the interact tool always works.)
     // (This is also ignored for layers which are inside clips and not the current focus.)
@@ -63836,6 +64065,7 @@ Wick.View.Layer = class extends Wick.View {
     var opacity = onionMult * Wick.View.Layer.BASE_ONION_OPACITY;
     frame.view.objectsLayer.locked = true;
     frame.view.objectsLayer.opacity = opacity;
+    frame.view.objectsLayer.blendMode = 'normal';
   }
 
 };
@@ -64799,6 +65029,21 @@ Wick.GUIElement.ActionButtonsContainer = class extends Wick.GUIElement {
         this.model.project.createTween();
         this.projectWasModified();
       }
+    }); // Added for the editor: show guide layers while playing (on/off), and push/overwrite for frame length.
+
+    var hooks = () => Wick.GUIElement.editorHooks;
+    this.guidesButton = new Wick.GUIElement.ActionButton(this.model, {
+      tooltip: 'Guides while playing',
+      icon: 'guides_off',
+      clickFn: () => { if (hooks()) hooks().toggleGuides(); this.projectWasSoftModified(); }
+    });
+    this.pushButton = new Wick.GUIElement.ActionButton(this.model, {
+      tooltip: 'Push', icon: 'mode_push_off', height: 8, width: 14,
+      clickFn: () => { if (hooks()) hooks().setFrameMode('push'); this.projectWasSoftModified(); }
+    });
+    this.overwriteButton = new Wick.GUIElement.ActionButton(this.model, {
+      tooltip: 'Overwrite', icon: 'mode_overwrite_off', height: 8, width: 14,
+      clickFn: () => { if (hooks()) hooks().setFrameMode('overwrite'); this.projectWasSoftModified(); }
     }); // Only draw action buttons on bottom if we're not on mobile.
 
     if (!Wick.GUIElement.IS_MOBILE) {
@@ -64829,6 +65074,24 @@ Wick.GUIElement.ActionButtonsContainer = class extends Wick.GUIElement {
         }
       });
     }
+  }
+
+  /* A button that's green when on. */
+  _drawToggle(button, icon, on, x, y) {
+    var ctx = this.ctx;
+    ctx.save();
+    ctx.translate(x, y);
+
+    if (on) {
+      ctx.fillStyle = '#1EE29A';
+      ctx.beginPath();
+      ctx.roundRect(-button.width, -button.height, button.width * 2, button.height * 2, 3);
+      ctx.fill();
+    }
+
+    button.icon = icon + (on ? '_on' : '_off');
+    button.draw(true);
+    ctx.restore();
   }
 
   draw() {
@@ -64862,14 +65125,21 @@ Wick.GUIElement.ActionButtonsContainer = class extends Wick.GUIElement {
       ctx.save();
       ctx.translate(54, this.canvas.height - Wick.GUIElement.NUMBER_LINE_HEIGHT - 4);
       this.gridSizeButton.draw(true);
-      ctx.restore();
+      ctx.restore(); // Push / Overwrite (what a longer frame does to the frames after it)
+
+      if (Wick.GUIElement.editorHooks) {
+        var mode = Wick.GUIElement.editorHooks.getFrameMode();
+        var y = this.canvas.height - Wick.GUIElement.NUMBER_LINE_HEIGHT - 4;
+        this._drawToggle(this.pushButton, 'mode_push', mode === 'push', 94, y);
+        this._drawToggle(this.overwriteButton, 'mode_overwrite', mode === 'overwrite', 124, y);
+      }
     }
 
     var tweenButtonIsActive = this.model.project.canCreateTween;
     var deleteButtonIsActive = this.model.project.selection.getSelectedObjects('Timeline').length > 0;
     ctx.save();
     ctx.save();
-    var widthOfActionButtonContainer = 90;
+    var widthOfActionButtonContainer = Wick.GUIElement.editorHooks ? 120 : 90;
     var bump = 10;
     var leftOfContainer = Wick.GUIElement.LAYERS_CONTAINER_WIDTH + bump - widthOfActionButtonContainer;
     ctx.translate(leftOfContainer, 0); // Delete Frame button
@@ -64891,7 +65161,12 @@ Wick.GUIElement.ActionButtonsContainer = class extends Wick.GUIElement {
     ctx.globalAlpha = tweenButtonIsActive ? 1.0 : 0.3;
     ctx.translate(60, 20);
     this.addTweenButton.draw(tweenButtonIsActive);
-    ctx.restore();
+    ctx.restore(); // Guides while playing, right of Add Tween (green when on)
+
+    if (Wick.GUIElement.editorHooks) {
+      this._drawToggle(this.guidesButton, 'guides', Wick.GUIElement.editorHooks.getGuides(), 90, 20);
+    }
+
     ctx.restore();
     ctx.restore();
   }
@@ -65057,6 +65332,23 @@ Wick.GUIElement.BreadcrumbsButton = class extends Wick.GUIElement.Button {
  * You should have received a copy of the GNU General Public License
  * along with Wick Engine.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+/**
+ * Loop frames (a frame holding only one clip that follows the main timeline) show
+ * where the drawings inside them start. Returns null for ordinary frames.
+ */
+Wick.GUIElement.loopInfoForFrame = function (frame) {
+  if (!frame || frame.paths.length || frame.clips.length !== 1) return null;
+  var clip = frame.clips[0];
+  if (!clip.isSynced || clip.animationType === 'single') return null;
+  var len = Math.max(1, clip.timeline.length);
+  var starts = {};
+  clip.timeline.layers.forEach(function (layer) {
+    layer.frames.forEach(function (f) { starts[f.start] = true; });
+  });
+  return { clip: clip, len: len, starts: starts, once: clip.animationType === 'playOnce' };
+};
+
 Wick.GUIElement.Frame = class extends Wick.GUIElement {
   constructor(model) {
     super(model);
@@ -65085,6 +65377,26 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
     ctx.beginPath();
     ctx.roundRect(0, 0, widthPx, heightPx, Wick.GUIElement.FRAME_BORDER_RADIUS);
     ctx.fill();
+
+    // Loops: each pass gets its own shade, with a line where the loop starts over.
+    var loopInfo = Wick.GUIElement.loopInfoForFrame(this.model);
+    if (loopInfo) {
+      ctx.save();
+      ctx.clip();
+      for (var pass = 0; pass * loopInfo.len < this.model.length; pass++) {
+        var passX = pass * loopInfo.len * this.gridCellWidth;
+        var passW = Math.min(loopInfo.len, this.model.length - pass * loopInfo.len) * this.gridCellWidth;
+        ctx.fillStyle = loopInfo.once && pass > 0 ? '#e4e4e4' : (pass % 2 === 0 ? '#ddd2ff' : '#c9b8ff');
+        ctx.fillRect(passX, 0, passW, heightPx);
+        if (pass > 0 && !loopInfo.once) {
+          ctx.fillStyle = '#6b4bd6';
+          ctx.fillRect(passX - 1, 0, 2, heightPx);
+        }
+      }
+      ctx.restore();
+      ctx.beginPath();
+      ctx.roundRect(0, 0, widthPx, heightPx, Wick.GUIElement.FRAME_BORDER_RADIUS);
+    }
 
     if (!edge && this.mouseState === 'over' || this.mouseState === 'down') {
       ctx.lineWidth = 3;
@@ -65171,6 +65483,27 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
       }
 
       ctx.stroke();
+
+      // Loops: a dot wherever a new drawing inside the loop starts, plus the loop's name.
+      if (loopInfo) {
+        ctx.fillStyle = '#6b4bd6';
+        for (var cell = 1; cell < this.model.length; cell++) {
+          if (loopInfo.once && cell >= loopInfo.len) break;
+          if (loopInfo.starts[(cell % loopInfo.len) + 1]) {
+            ctx.beginPath();
+            ctx.arc(cell * this.gridCellWidth + this.gridCellWidth / 2, this.gridCellHeight / 2, r * 0.8, 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        }
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, widthPx, heightPx);
+        ctx.clip();
+        ctx.font = 'bold 10px Nunito, sans-serif';
+        ctx.fillStyle = '#4a2fb0';
+        ctx.fillText('\u27F3 ' + (loopInfo.clip.identifier || 'Loop'), 4, 11);
+        ctx.restore();
+      }
     } else if (this.model.sound) {
       // Sound waveform
       var framerate = this.model.project.framerate;
@@ -65205,7 +65538,23 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
   }
 
   onMouseDown(e) {
-    this._clickedEdge = this._mouseOverFrameEdge();
+    this._clickedEdge = this._mouseOverFrameEdge(); // Double tap a frame, then drag: select frames with a box (from this frame) instead of moving it.
+
+    // (Browsers send a pretend mouse click right after each finger tap: don't count that as a second tap.)
+    var now = Date.now();
+    var isTouch = !!(e && e.touches);
+    if (isTouch) Wick.GUIElement.Frame._lastTouch = now;
+    var echo = !isTouch && now - (Wick.GUIElement.Frame._lastTouch || 0) < 900;
+    var last = Wick.GUIElement.Frame._lastTap;
+    this._boxSelect = !echo && !!(last && last.frame === this.model && now - last.time < 450 && !this._clickedEdge);
+    if (!echo) Wick.GUIElement.Frame._lastTap = this._boxSelect ? null : { frame: this.model, time: now };
+
+    if (this._boxSelect) {
+      var container = this.model.parentTimeline.guiElement.framesContainer;
+      container._selectionBox = new Wick.GUIElement.SelectionBox(this.model.parentTimeline);
+      this.projectWasSoftModified();
+      return;
+    }
     var playheadPosition = this.model.start + Math.floor(this.localMouse.x / this.gridCellWidth);
     this.model.project.activeTimeline.playheadPosition = playheadPosition;
 
@@ -65226,6 +65575,11 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
   }
 
   onMouseDrag(e) {
+    if (this._boxSelect) {
+      this.model.parentTimeline.guiElement.framesContainer.onMouseDrag(e);
+      return;
+    }
+
     if (!this._ghost) {
       var edge = this._clickedEdge;
 
@@ -65238,6 +65592,13 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
   }
 
   onMouseUp(e) {
+    if (this._boxSelect) {
+      this._boxSelect = false;
+      var container = this.model.parentTimeline.guiElement.framesContainer;
+      if (container._selectionBox) container.onMouseUp(e);
+      return;
+    }
+
     if (this._ghost) {
       this._ghost.finish();
 
@@ -65492,6 +65853,37 @@ Wick.GUIElement.FrameGhost = class extends Wick.GUIElement.Ghost {
       frame.start += this.moveCols;
       frame.end += this.moveCols;
     });
+
+    // Push mode (set in the editor): frames in the way move along instead of being covered.
+    var pushing = Wick.GUIElement.editorHooks && Wick.GUIElement.editorHooks.getFrameMode() === 'push';
+    if (pushing) {
+        var byLayer = {};
+        this._frames.forEach(frame => {
+        var index = frame._originalLayerIndex + this.moveRows;
+        (byLayer[index] = byLayer[index] || []).push({ start: frame.start, end: frame.end });
+        });
+        Object.keys(byLayer).forEach(index => {
+        var layer = timeline.layers[index];
+        if (!layer) return;
+        var taken = byLayer[index];
+        layer.frames.slice().sort((a, b) => a.start - b.start).forEach(other => {
+            var moved = true;
+            while (moved) {
+            moved = false;
+            taken.forEach(t => {
+                if (other.start <= t.end && other.end >= t.start) {
+                var shift = t.end - other.start + 1;
+                other.start += shift;
+                other.end += shift;
+                moved = true;
+                }
+            });
+            }
+            taken.push({ start: other.start, end: other.end });
+        });
+        });
+    }
+
 
     this._frames.forEach(frame => {
       var layer = timeline.layers[frame._originalLayerIndex + this.moveRows];
@@ -65780,6 +66172,35 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
         this.projectWasModified();
       }
     });
+    this.maskButton = new Wick.GUIElement.LayerButton(model, {
+      toggledTooltip: 'Clipping and masking',
+      untoggledTooltip: 'Clipping and masking',
+      toggledIcon: 'layer_mode',
+      untoggledIcon: 'layer_mode',
+      isToggledFn: () => {
+        return !!this.model.maskMode;
+      },
+      clickFn: () => {
+        this.model.activate();
+        var hooks = Wick.GUIElement.editorHooks;
+        if (hooks && hooks.openLayerMode) hooks.openLayerMode(this.model);
+        this.projectWasModified();
+      }
+    });
+    this.guideButton = new Wick.GUIElement.LayerButton(model, {
+      toggledTooltip: 'Guide layer: left out of exports. Tap to export it again.',
+      untoggledTooltip: 'Make this a guide layer (left out of exports)',
+      toggledIcon: 'guide_layer',
+      untoggledIcon: 'guide_layer',
+      isToggledFn: () => {
+        return this.model.isGuide;
+      },
+      clickFn: () => {
+        this.model.isGuide = !this.model.isGuide;
+        this.model.activate();
+        this.projectWasModified();
+      }
+    });
   }
 
   draw() {
@@ -65820,6 +66241,35 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.roundRect(0, 0, width, height, Wick.GUIElement.LAYER_LABEL_BORDER_RADIUS);
     ctx.fill();
     ctx.stroke();
+
+    if (this.model.isGuide) {
+      // Guide layers: diagonal stripes and a GUIDE tag
+      ctx.save();
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(70, 90, 200, 0.28)';
+      ctx.lineWidth = 6;
+      for (var stripe = -height; stripe < width; stripe += 16) {
+        ctx.beginPath();
+        ctx.moveTo(stripe, height);
+        ctx.lineTo(stripe + height, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.font = 'bold 10px ' + Wick.GUIElement.LAYER_LABEL_FONT_FAMILY;
+      ctx.fillStyle = '#2b3a99';
+      ctx.fillText('GUIDE', width - ctx.measureText('GUIDE').width - 8, height - 6);
+    }
+
+    // Clipping and mask layers: a colored edge and a small tag
+    var maskMode = this.model.maskMode;
+    if (maskMode) {
+      var tagText = {clip: 'CLIP ↓', mask: 'MASK', masked: 'MASKED'}[maskMode];
+      ctx.fillStyle = maskMode === 'clip' ? '#d9822b' : '#8a4fd6';
+      ctx.fillRect(0, 3, 5, height - 6);
+      ctx.font = 'bold 9px ' + Wick.GUIElement.LAYER_LABEL_FONT_FAMILY;
+      ctx.fillText(tagText, width - ctx.measureText(tagText).width - 8, 11);
+    }
+
     ctx.restore(); // Label text
 
     var maxWidth = Wick.GUIElement.LAYERS_CONTAINER_WIDTH - 10;
@@ -65829,7 +66279,7 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.clip();
     ctx.font = "16px " + Wick.GUIElement.LAYER_LABEL_FONT_FAMILY;
     ctx.fillStyle = this.model.isActive ? Wick.GUIElement.LAYER_LABEL_ACTIVE_FONT_COLOR : Wick.GUIElement.LAYER_LABEL_INACTIVE_FONT_COLOR;
-    ctx.fillText(this.model.name, 57, this.gridCellHeight / 2 + 6);
+    ctx.fillText(this.model.name, 97, this.gridCellHeight / 2 + 6);
     ctx.restore(); // Buttons
 
     ctx.save();
@@ -65839,6 +66289,14 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.save();
     ctx.translate(40, this.gridCellHeight / 2);
     this.lockButton.draw(this.model.locked ? 'lock_closed' : 'lock_open', this.model.locked);
+    ctx.restore();
+    ctx.save();
+    ctx.translate(60, this.gridCellHeight / 2);
+    this.guideButton.draw();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(80, this.gridCellHeight / 2);
+    this.maskButton.draw();
     ctx.restore(); // Reordering ghost
 
     if (this.mouseState === 'down') {
@@ -66093,6 +66551,80 @@ Wick.GUIElement.LayersContainer = class extends Wick.GUIElement {
  * You should have received a copy of the GNU General Public License
  * along with Wick Engine.  If not, see <https://www.gnu.org/licenses/>.
  */
+Wick.GUIElement.PlayRangeHandle = class extends Wick.GUIElement {
+    constructor (model, side) {
+        super(model);
+        this.side = side;
+        this.cursor = 'ew-resize';
+        this.canAutoScrollX = true;
+    }
+
+    get _edgeX () {
+        var r = Wick.GUIElement.playRange;
+        if (!r) return 0;
+        return this.side === 'start' ? (r.start - 1) * this.gridCellWidth : r.end * this.gridCellWidth;
+    }
+
+    draw () {
+        super.draw();
+        var r = Wick.GUIElement.playRange;
+        if (!r) return;
+        var ctx = this.ctx;
+        var x = this._edgeX;
+        var h = Wick.GUIElement.NUMBER_LINE_HEIGHT;
+        var w = 14;
+        var dir = this.side === 'start' ? -1 : 1;
+        ctx.save();
+        ctx.fillStyle = this.mouseState === 'out' ? '#1EE29A' : '#8ff7d1';
+        ctx.strokeStyle = '#0b3d2c';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x + dir * w, 0);
+        ctx.lineTo(x + dir * w, h * 0.42);
+        ctx.lineTo(x, h * 0.62);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // grip lines
+        ctx.strokeStyle = 'rgba(11, 61, 44, 0.7)';
+        ctx.beginPath();
+        ctx.moveTo(x + dir * 4, 4); ctx.lineTo(x + dir * 4, h * 0.36);
+        ctx.moveTo(x + dir * 7, 4); ctx.lineTo(x + dir * 7, h * 0.36);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    get bounds () {
+        var r = Wick.GUIElement.playRange;
+        if (!r || this.model !== this.model.project.root.timeline) return null;
+        var x = this._edgeX;
+        return {
+            x: this.side === 'start' ? x - 22 : x - 4,
+            y: 0,
+            width: 26,
+            height: Wick.GUIElement.NUMBER_LINE_HEIGHT * 0.75,
+        };
+    }
+
+    onMouseDrag (e) {
+        var r = Wick.GUIElement.playRange;
+        if (!r) return;
+        var frame = Math.round(this.localMouse.x / this.gridCellWidth);
+        if (this.side === 'start') {
+            r.start = Math.max(1, Math.min(r.end, frame + 1));
+        } else {
+            r.end = Math.max(r.start, frame);
+        }
+        if (Wick.GUIElement.onPlayRangeChange) Wick.GUIElement.onPlayRangeChange({ start: r.start, end: r.end });
+        this.projectWasSoftModified();
+    }
+
+    onMouseUp (e) {
+        this.projectWasModified();
+    }
+};
+
 Wick.GUIElement.NumberLine = class extends Wick.GUIElement {
   constructor(model) {
     super(model);
@@ -66101,6 +66633,8 @@ Wick.GUIElement.NumberLine = class extends Wick.GUIElement {
     this.playhead = new Wick.GUIElement.Playhead(model);
     this.onionSkinRangeLeft = new Wick.GUIElement.OnionSkinRange(model, 'left');
     this.onionSkinRangeRight = new Wick.GUIElement.OnionSkinRange(model, 'right');
+    this.rangeStartHandle = new Wick.GUIElement.PlayRangeHandle(model, 'start');
+    this.rangeEndHandle = new Wick.GUIElement.PlayRangeHandle(model, 'end');
   }
 
   draw() {
@@ -66117,7 +66651,28 @@ Wick.GUIElement.NumberLine = class extends Wick.GUIElement {
     ctx.fillStyle = Wick.GUIElement.TIMELINE_BACKGROUND_COLOR;
     ctx.beginPath();
     ctx.rect(this.project.scrollX - 2, 0, width, height);
-    ctx.fill(); // Draw number line cells
+    ctx.fill(); // Play range (set in the editor), shown on the main timeline only
+
+    var playRange = Wick.GUIElement.playRange;
+    if (playRange && this.model === this.model.project.root.timeline) {
+      var rangeX = (playRange.start - 1) * this.gridCellWidth;
+      var rangeW = (playRange.end - playRange.start + 1) * this.gridCellWidth;
+      ctx.fillStyle = 'rgba(30, 226, 154, 0.25)';
+      ctx.fillRect(rangeX, 0, rangeW, height);
+      ctx.fillStyle = '#1EE29A';
+      ctx.fillRect(rangeX, 0, 3, height);
+      ctx.fillRect(rangeX + rangeW - 3, 0, 3, height);
+      ctx.fillRect(rangeX, 0, rangeW, 3);
+    } // Loop being edited in place (set in the editor): a purple band along the bottom
+
+
+    var loopEdit = Wick.GUIElement.loopEdit;
+    if (loopEdit && this.model === this.model.project.root.timeline) {
+      ctx.fillStyle = 'rgba(177, 151, 252, 0.35)';
+      ctx.fillRect((loopEdit.start - 1) * this.gridCellWidth, height - 7, (loopEdit.end - loopEdit.start + 1) * this.gridCellWidth, 7);
+      ctx.fillStyle = '#b197fc';
+      ctx.fillRect((loopEdit.start - 1) * this.gridCellWidth, height - 7, (loopEdit.cycleEnd - loopEdit.start + 1) * this.gridCellWidth, 7);
+    } // Draw number line cells
 
     for (var i = -1; i < width / this.gridCellWidth + 1; i++) {
       var skip = Math.round(this.project.scrollX / this.gridCellWidth);
@@ -66135,7 +66690,13 @@ Wick.GUIElement.NumberLine = class extends Wick.GUIElement {
     } // Draw playhead
 
 
-    this.playhead.draw();
+    this.playhead.draw(); // Play range handles (drawn last so they're easy to grab)
+
+    if (Wick.GUIElement.playRange && this.model === this.model.project.root.timeline) {
+      this.rangeStartHandle.draw();
+      this.rangeEndHandle.draw();
+    }
+
     ctx.restore();
   } // Helper function for drawing each cell of the numberline (draws the border and the number)
 

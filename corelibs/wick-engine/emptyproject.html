@@ -49598,6 +49598,7 @@ Wick.Layer = class extends Wick.Base {
     this.locked = args.locked === undefined ? false : args.locked;
     this.hidden = args.hidden === undefined ? false : args.hidden;
     this.name = args.name || null;
+    this._isGuide = args.isGuide;
   }
 
   _serialize(args) {
@@ -49605,6 +49606,7 @@ Wick.Layer = class extends Wick.Base {
 
     data.locked = this.locked;
     data.hidden = this.hidden;
+    if (typeof this._isGuide === 'boolean') data.isGuide = this._isGuide;
     return data;
   }
 
@@ -49613,6 +49615,33 @@ Wick.Layer = class extends Wick.Base {
 
     this.locked = data.locked;
     this.hidden = data.hidden;
+    this._isGuide = data.isGuide;
+  }
+  /**
+   * Guide layers show while editing but are left out of exports (and, if the editor
+   * says so, out of playback). Layers named Notes or Annotations are guides unless
+   * the switch has been turned off for them.
+   * @type {boolean}
+   */
+
+
+  get isGuide() {
+    if (typeof this._isGuide === 'boolean') return this._isGuide;
+    return /^\s*(notes?|annotations?)\s*$/i.test(this.name || '');
+  }
+
+  set isGuide(isGuide) {
+    this._isGuide = !!isGuide;
+  }
+  /**
+   * Should this layer be left out of what's drawn right now?
+   * @type {boolean}
+   */
+
+
+  get isLeftOutOfRender() {
+    if (!this.isGuide || !this.project) return false;
+    return this.project.isPublished || !!(this.project._playing && Wick.Layer.hideGuidesWhilePlaying);
   }
 
   get classname() {
@@ -63752,7 +63781,7 @@ Wick.View.Timeline = class extends Wick.View {
   render() {
     this.frameLayers = [];
     var layersInRenderOrder = this.model.layers.filter(layer => {
-      if (layer.project.isPublished && /^\s*(notes?|annotations?)\s*$/i.test(layer.name || '')) return false;
+      if (layer.isLeftOutOfRender) return false;
       return layer.project.isPublished || !layer.hidden;
     }).reverse();
     layersInRenderOrder.forEach(layer => {
@@ -65072,6 +65101,23 @@ Wick.GUIElement.BreadcrumbsButton = class extends Wick.GUIElement.Button {
  * You should have received a copy of the GNU General Public License
  * along with Wick Engine.  If not, see <https://www.gnu.org/licenses/>.
  */
+
+/**
+ * Loop frames (a frame holding only one clip that follows the main timeline) show
+ * where the drawings inside them start. Returns null for ordinary frames.
+ */
+Wick.GUIElement.loopInfoForFrame = function (frame) {
+  if (!frame || frame.paths.length || frame.clips.length !== 1) return null;
+  var clip = frame.clips[0];
+  if (!clip.isSynced || clip.animationType === 'single') return null;
+  var len = Math.max(1, clip.timeline.length);
+  var starts = {};
+  clip.timeline.layers.forEach(function (layer) {
+    layer.frames.forEach(function (f) { starts[f.start] = true; });
+  });
+  return { clip: clip, len: len, starts: starts, once: clip.animationType === 'playOnce' };
+};
+
 Wick.GUIElement.Frame = class extends Wick.GUIElement {
   constructor(model) {
     super(model);
@@ -65100,6 +65146,26 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
     ctx.beginPath();
     ctx.roundRect(0, 0, widthPx, heightPx, Wick.GUIElement.FRAME_BORDER_RADIUS);
     ctx.fill();
+
+    // Loops: each pass gets its own shade, with a line where the loop starts over.
+    var loopInfo = Wick.GUIElement.loopInfoForFrame(this.model);
+    if (loopInfo) {
+      ctx.save();
+      ctx.clip();
+      for (var pass = 0; pass * loopInfo.len < this.model.length; pass++) {
+        var passX = pass * loopInfo.len * this.gridCellWidth;
+        var passW = Math.min(loopInfo.len, this.model.length - pass * loopInfo.len) * this.gridCellWidth;
+        ctx.fillStyle = loopInfo.once && pass > 0 ? '#e4e4e4' : (pass % 2 === 0 ? '#ddd2ff' : '#c9b8ff');
+        ctx.fillRect(passX, 0, passW, heightPx);
+        if (pass > 0 && !loopInfo.once) {
+          ctx.fillStyle = '#6b4bd6';
+          ctx.fillRect(passX - 1, 0, 2, heightPx);
+        }
+      }
+      ctx.restore();
+      ctx.beginPath();
+      ctx.roundRect(0, 0, widthPx, heightPx, Wick.GUIElement.FRAME_BORDER_RADIUS);
+    }
 
     if (!edge && this.mouseState === 'over' || this.mouseState === 'down') {
       ctx.lineWidth = 3;
@@ -65186,6 +65252,27 @@ Wick.GUIElement.Frame = class extends Wick.GUIElement {
       }
 
       ctx.stroke();
+
+      // Loops: a dot wherever a new drawing inside the loop starts, plus the loop's name.
+      if (loopInfo) {
+        ctx.fillStyle = '#6b4bd6';
+        for (var cell = 1; cell < this.model.length; cell++) {
+          if (loopInfo.once && cell >= loopInfo.len) break;
+          if (loopInfo.starts[(cell % loopInfo.len) + 1]) {
+            ctx.beginPath();
+            ctx.arc(cell * this.gridCellWidth + this.gridCellWidth / 2, this.gridCellHeight / 2, r * 0.8, 0, 2 * Math.PI);
+            ctx.fill();
+          }
+        }
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, widthPx, heightPx);
+        ctx.clip();
+        ctx.font = 'bold 10px Nunito, sans-serif';
+        ctx.fillStyle = '#4a2fb0';
+        ctx.fillText('\u27F3 ' + (loopInfo.clip.identifier || 'Loop'), 4, 11);
+        ctx.restore();
+      }
     } else if (this.model.sound) {
       // Sound waveform
       var framerate = this.model.project.framerate;
@@ -65795,6 +65882,20 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
         this.projectWasModified();
       }
     });
+    this.guideButton = new Wick.GUIElement.LayerButton(model, {
+      toggledTooltip: 'Guide layer: left out of exports. Tap to export it again.',
+      untoggledTooltip: 'Make this a guide layer (left out of exports)',
+      toggledIcon: 'guide_layer',
+      untoggledIcon: 'guide_layer',
+      isToggledFn: () => {
+        return this.model.isGuide;
+      },
+      clickFn: () => {
+        this.model.isGuide = !this.model.isGuide;
+        this.model.activate();
+        this.projectWasModified();
+      }
+    });
   }
 
   draw() {
@@ -65835,6 +65936,25 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.roundRect(0, 0, width, height, Wick.GUIElement.LAYER_LABEL_BORDER_RADIUS);
     ctx.fill();
     ctx.stroke();
+
+    if (this.model.isGuide) {
+      // Guide layers: diagonal stripes and a GUIDE tag
+      ctx.save();
+      ctx.clip();
+      ctx.strokeStyle = 'rgba(70, 90, 200, 0.28)';
+      ctx.lineWidth = 6;
+      for (var stripe = -height; stripe < width; stripe += 16) {
+        ctx.beginPath();
+        ctx.moveTo(stripe, height);
+        ctx.lineTo(stripe + height, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.font = 'bold 10px ' + Wick.GUIElement.LAYER_LABEL_FONT_FAMILY;
+      ctx.fillStyle = '#2b3a99';
+      ctx.fillText('GUIDE', width - ctx.measureText('GUIDE').width - 8, height - 6);
+    }
+
     ctx.restore(); // Label text
 
     var maxWidth = Wick.GUIElement.LAYERS_CONTAINER_WIDTH - 10;
@@ -65844,7 +65964,7 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.clip();
     ctx.font = "16px " + Wick.GUIElement.LAYER_LABEL_FONT_FAMILY;
     ctx.fillStyle = this.model.isActive ? Wick.GUIElement.LAYER_LABEL_ACTIVE_FONT_COLOR : Wick.GUIElement.LAYER_LABEL_INACTIVE_FONT_COLOR;
-    ctx.fillText(this.model.name, 57, this.gridCellHeight / 2 + 6);
+    ctx.fillText(this.model.name, 77, this.gridCellHeight / 2 + 6);
     ctx.restore(); // Buttons
 
     ctx.save();
@@ -65854,6 +65974,10 @@ Wick.GUIElement.Layer = class extends Wick.GUIElement {
     ctx.save();
     ctx.translate(40, this.gridCellHeight / 2);
     this.lockButton.draw(this.model.locked ? 'lock_closed' : 'lock_open', this.model.locked);
+    ctx.restore();
+    ctx.save();
+    ctx.translate(60, this.gridCellHeight / 2);
+    this.guideButton.draw();
     ctx.restore(); // Reordering ghost
 
     if (this.mouseState === 'down') {
@@ -66132,7 +66256,19 @@ Wick.GUIElement.NumberLine = class extends Wick.GUIElement {
     ctx.fillStyle = Wick.GUIElement.TIMELINE_BACKGROUND_COLOR;
     ctx.beginPath();
     ctx.rect(this.project.scrollX - 2, 0, width, height);
-    ctx.fill(); // Draw number line cells
+    ctx.fill(); // Play range (set in the editor), shown on the main timeline only
+
+    var playRange = Wick.GUIElement.playRange;
+    if (playRange && this.model === this.model.project.root.timeline) {
+      var rangeX = (playRange.start - 1) * this.gridCellWidth;
+      var rangeW = (playRange.end - playRange.start + 1) * this.gridCellWidth;
+      ctx.fillStyle = 'rgba(30, 226, 154, 0.25)';
+      ctx.fillRect(rangeX, 0, rangeW, height);
+      ctx.fillStyle = '#1EE29A';
+      ctx.fillRect(rangeX, 0, 3, height);
+      ctx.fillRect(rangeX + rangeW - 3, 0, 3, height);
+      ctx.fillRect(rangeX, 0, rangeW, 3);
+    } // Draw number line cells
 
     for (var i = -1; i < width / this.gridCellWidth + 1; i++) {
       var skip = Math.round(this.project.scrollX / this.gridCellWidth);

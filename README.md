@@ -1,6 +1,6 @@
-# Wick Editor (iPad fix)
+# Keyflame
 
-A copy of the open-source [Wick Editor](https://github.com/Wicklets/wick-editor) (v1.19.3), patched so it works on iPad, hosted with GitHub Pages.
+Keyflame is built on the open-source [Wick Editor](https://github.com/Wicklets/wick-editor) (v1.19.3), reworked for iPad and the classroom, hosted with GitHub Pages.
 
 **Open the editor:** https://animate.jabari.art
 
@@ -13,7 +13,7 @@ This is the classroom version. New features are built and tested in a separate r
 - **Sound import is more reliable.** Fixed a file-extension check in the engine and added `.m4a`/`.aac` (iPad Voice Memos).
 - **Learn tab.** Example exercises from `learn/examples`, browsable by animation principle. Tapping one opens it as a new copy. Layers named Notes are locked when opened and left out of exports. See `learn/README.md` for how to add examples.
 - **Sound library.** The + button in the Asset Library opens Sounds (Memes, Whooshes & Hits, Everyday, Drums & Music, Robots & Glitch, Interface, Game Blips) and Clips. See `sounds/README.md` for where each set comes from.
-- **My Work and teacher mode** (hidden until `cloud-config.json` is added). Student logins with a picture and PIN, online saves, class rosters and login cards, publishing to Learn, and Class Sounds. See `cloud/README.md`.
+- **My Work and teacher mode** (on: `cloud-config.json` points at the animate-jabari-art Firebase project). Student logins with a picture and PIN, online saves, class rosters and login cards, publishing to Learn, and Class Sounds. See `cloud/README.md`.
 - **Network check.** `nettest.html` checks whether a school network can reach the save service.
 - **Hosting tweaks.** Built-in library objects are served as `.wickobj.json`, and the video exporter (`ffmpeg.js`) is split into two files.
 
